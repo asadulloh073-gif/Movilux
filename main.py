@@ -398,4 +398,117 @@ async def handle_stateless_receipt(message: types.Message) -> None:
         await message.answer("✅ To‘lov chekingiz adminga yuborildi. Tasdiqlangach obunangiz avtomatik faollashadi.")
     except Exception as exc:
         logger.exception("Chekni qayta ishlashda xatolik: %s", exc)
-        await
+        await message.answer("⚠️ Chekni yuborishda xatolik yuz berdi. Birozdan so‘ng qayta urinib ko‘ring.")
+
+
+@dp.callback_query(F.data.startswith(("pay_ok:", "pay_no:")))
+async def callback_admin_payment_decision(callback: types.CallbackQuery) -> None:
+    if not callback.from_user or callback.from_user.id != ADMIN_ID or not callback.message:
+        await callback.answer("Ruxsat yo‘q.", show_alert=True)
+        return
+
+    action, payment_id = callback.data.split(":", 1)
+
+    try:
+        if action == "pay_ok":
+            def _approve():
+                res = supabase.rpc("approve_payment_atomic", {"p_payment_id": payment_id}).execute()
+                return res.data[0] if res.data else None
+
+            res = await asyncio.to_thread(_approve)
+            if not res or res["status"] == "not_found":
+                await callback.answer("To‘lov topilmadi.", show_alert=True)
+                return
+
+            if res["status"] == "already_processed":
+                await callback.answer("Bu to‘lov allaqachon ko‘rib chiqilgan!", show_alert=True)
+                return
+
+            exp_dt = parse_iso_dt(res.get("new_expiry"))
+            await callback.message.edit_text(
+                f"{callback.message.html_text}\n\n✅ <b>TASDIQLANDI ({format_uz_time(exp_dt)} gacha)</b>",
+            )
+            await safe_send_message(
+                res["user_telegram_id"],
+                "🎉 <b>To‘lovingiz tasdiqlandi!</b>\n\n"
+                f"✅ Sizga <b>30 kunlik</b> Movilux Premium obunasi faollashtirildi.\n"
+                f"⏳ Amal qilish muddati: <b>{format_uz_time(exp_dt)}</b>\n\n"
+                "Endi istalgan kino yoki serial kodini yuborishingiz mumkin!",
+            )
+        else:
+            def _reject():
+                pay = supabase.table("payments").select("status, user_id").eq("id", payment_id).limit(1).execute()
+                if not pay.data or pay.data[0]["status"] != "pending":
+                    return None
+                supabase.table("payments").update({"status": "rejected"}).eq("id", payment_id).execute()
+                u = supabase.table("users").select("telegram_id").eq("id", pay.data[0]["user_id"]).limit(1).execute()
+                return u.data[0]["telegram_id"] if u.data else None
+
+            user_tg_id = await asyncio.to_thread(_reject)
+            if not user_tg_id:
+                await callback.answer("Bu to‘lov allaqachon ko‘rib chiqilgan!", show_alert=True)
+                return
+
+            await callback.message.edit_text(f"{callback.message.html_text}\n\n❌ <b>RAD ETILDI</b>")
+            await safe_send_message(
+                user_tg_id,
+                "❌ Kechirasiz, yuborilgan to‘lov cheki tasdiqlanmadi. Ma’lumotlarni tekshirib qayta yuboring.",
+            )
+
+        await callback.answer()
+    except Exception as exc:
+        logger.exception("To'lov qarorida xatolik: %s", exc)
+        await callback.answer("Xatolik yuz berdi, loglarni tekshiring.", show_alert=True)
+
+
+# ================= D. SERIAL QISMLARI VA SAHIFALASH =================
+@dp.callback_query(F.data == "noop")
+async def callback_noop(callback: types.CallbackQuery) -> None:
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("ep_pg:"))
+async def callback_episode_page(callback: types.CallbackQuery) -> None:
+    if not callback.message:
+        return
+    _, movie_id, page_str = callback.data.split(":")
+    page = int(page_str)
+
+    def _get_eps():
+        res = (
+            supabase.table("series_episodes")
+            .select("episode_number, telegram_message_id")
+            .eq("movie_id", movie_id)
+            .order("episode_number")
+            .execute()
+        )
+        return res.data or []
+
+    episodes = await asyncio.to_thread(_get_eps)
+    if episodes:
+        await callback.message.edit_reply_markup(reply_markup=build_episodes_keyboard(movie_id, episodes, page))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("ep:"))
+async def callback_send_episode(callback: types.CallbackQuery) -> None:
+    if not callback.from_user:
+        return
+
+    tg_id = callback.from_user.id
+    if tg_id != ADMIN_ID:
+        has_access, _ = await check_and_sync_user_access(tg_id)
+        if not has_access:
+            await callback.answer("⏳ Obuna muddatingiz tugagan!", show_alert=True)
+            return
+
+    _, movie_id, ep_num_str = callback.data.split(":")
+    ep_num = int(ep_num_str)
+
+    def _get_ep():
+        res = (
+            supabase.table("series_episodes")
+            .select("telegram_message_id")
+            .eq("movie_id", movie_id)
+            .eq("episode_number", ep_num)
+ 
